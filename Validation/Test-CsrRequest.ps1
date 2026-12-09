@@ -26,7 +26,7 @@
     Minimum acceptable ECC key size in bits. Default: 256.
 
 .PARAMETER AllowedSignatureAlgorithms
-    List of acceptable digital signature algorithms. Default: SHA256, SHA384, SHA512 variants.
+    List of acceptable digital signature algorithms (friendly names or OIDs). When non-empty, CSRs using unlisted signature algorithms fail validation. Default: SHA256, SHA384, SHA512 variants.
 
 .PARAMETER ForbiddenSignatureAlgorithms
     List of explicitly banned weak signature algorithms. Default: MD2, MD5, SHA1 variants.
@@ -36,6 +36,12 @@
 
 .PARAMETER DisallowWildcardSan
     Enforces that Subject Alternative Names MUST NOT contain wildcard domains (e.g. *.example.com).
+
+.PARAMETER DisallowUpnSan
+    Enforces that Subject Alternative Names MUST NOT contain a User Principal Name (UPN otherName, OID 1.3.6.1.4.1.311.20.2.3) to prevent ADCS ESC1 identity spoofing.
+
+.PARAMETER Strict
+    Enables strict CSR policy enforcement (-RequireSan, -DisallowWildcardSan, and -DisallowUpnSan).
 
 .PARAMETER AsJson
     Serializes and outputs the resulting validation object as a JSON string.
@@ -84,6 +90,12 @@ param(
 
     [Parameter()]
     [switch]$DisallowWildcardSan,
+
+    [Parameter()]
+    [switch]$DisallowUpnSan,
+
+    [Parameter()]
+    [switch]$Strict,
 
     [Parameter()]
     [switch]$AsJson
@@ -136,8 +148,10 @@ begin {
         $keyAlgorithm = 'Unknown'
         $keySize = 0
         $sigAlgorithm = 'Unknown'
+        $sigAlgorithmOid = $null
         $sigValid = $false
         $sanList = New-Object System.Collections.Generic.List[string]
+        $upnSans = New-Object System.Collections.Generic.List[string]
         $extensionList = New-Object System.Collections.Generic.List[string]
         $decodedSuccessfully = $false
 
@@ -200,6 +214,7 @@ begin {
                 # Signature Algorithm
                 if ($pkcs10.SignatureAlgorithm -and -not [string]::IsNullOrWhiteSpace($pkcs10.SignatureAlgorithm.FriendlyName)) {
                     $sigAlgorithm = $pkcs10.SignatureAlgorithm.FriendlyName
+                    $sigAlgorithmOid = $pkcs10.SignatureAlgorithm.Value
                 } elseif ($pkcs10.HashAlgorithm -and -not [string]::IsNullOrWhiteSpace($pkcs10.HashAlgorithm.FriendlyName)) {
                     $hashName = $pkcs10.HashAlgorithm.FriendlyName
                     if ($keyAlgorithm -match 'RSA') {
@@ -240,9 +255,16 @@ begin {
                                             } else {
                                                 $sanList.Add("DNS: $dnsVal")
                                             }
+                                            break
                                         }
-                                        2 { $sanList.Add("RFC822: $($an.strValue)") }
-                                        7 { $sanList.Add("URI: $($an.strValue)") }
+                                        2 {
+                                            $sanList.Add("RFC822: $($an.strValue)")
+                                            break
+                                        }
+                                        7 {
+                                            $sanList.Add("URI: $($an.strValue)")
+                                            break
+                                        }
                                         8 {
                                             try {
                                                 $rawBase64 = $an.RawData(1)
@@ -256,11 +278,24 @@ begin {
                                             } catch {
                                                 $violations.Add("Malformed IP Subject Alternative Name: ASN.1 encoding error: $($_.Exception.Message)")
                                             }
+                                            break
+                                        }
+                                        { $_ -eq 11 -or ($an.ObjectId -and $an.ObjectId.Value -eq '1.3.6.1.4.1.311.20.2.3') } {
+                                            $upnVal = $an.strValue
+                                            if ([string]::IsNullOrWhiteSpace($upnVal) -or $upnVal -match "[\x00-\x1F\x7F]") {
+                                                $violations.Add("Malformed UPN Subject Alternative Name (OID 1.3.6.1.4.1.311.20.2.3): contains invalid characters, control bytes, or is empty.")
+                                                $upnSans.Add("<malformed>")
+                                            } else {
+                                                $sanList.Add("UPN: $upnVal")
+                                                $upnSans.Add($upnVal)
+                                            }
+                                            break
                                         }
                                         default {
                                             if (-not [string]::IsNullOrWhiteSpace($an.strValue)) {
                                                 $sanList.Add("Other($($an.Type)): $($an.strValue)")
                                             }
+                                            break
                                         }
                                     }
                                 }
@@ -319,6 +354,12 @@ begin {
                     foreach ($m in $sanMatches) {
                         $sanList.Add("DNS: $($m.Groups[1].Value.Trim())")
                     }
+                    $upnMatches = [regex]::Matches($certutilOut, 'Principal Name=([^\r\n]+)')
+                    foreach ($m in $upnMatches) {
+                        $upnVal = $m.Groups[1].Value.Trim()
+                        $sanList.Add("UPN: $upnVal")
+                        $upnSans.Add($upnVal)
+                    }
                 }
             } finally {
                 if (Test-Path $tempFile) { Remove-Item -Path $tempFile -Force -ErrorAction SilentlyContinue }
@@ -362,21 +403,64 @@ begin {
             }
         }
 
+        # Build Parsed Subject Table early so SAN checks can inspect Subject CN bindings
+        $parsedSubject = Parse-DistinguishedName -DnString $subjectDn
+        $commonName = if ($parsedSubject.Contains('CN')) { $parsedSubject['CN'] } else { $null }
+
         # 3. Signature Hash Algorithm
+        $sigAlgOidMap = @{
+            'sha256RSA'   = '1.2.840.113549.1.1.11'
+            'sha384RSA'   = '1.2.840.113549.1.1.12'
+            'sha512RSA'   = '1.2.840.113549.1.1.13'
+            'sha256ECDSA' = '1.2.840.10045.4.3.2'
+            'sha384ECDSA' = '1.2.840.10045.4.3.3'
+            'sha512ECDSA' = '1.2.840.10045.4.3.4'
+            'md2RSA'      = '1.2.840.113549.1.1.2'
+            'md5RSA'      = '1.2.840.113549.1.1.4'
+            'sha1RSA'     = '1.2.840.113549.1.1.5'
+            'sha1ECDSA'   = '1.2.840.10045.4.1'
+        }
+        if (-not $sigAlgorithmOid -and $sigAlgOidMap.ContainsKey($sigAlgorithm)) {
+            $sigAlgorithmOid = $sigAlgOidMap[$sigAlgorithm]
+        }
+
+        $isForbiddenSigAlg = $false
         foreach ($forbidden in $ForbiddenSignatureAlgorithms) {
-            if ($sigAlgorithm -match [regex]::Escape($forbidden)) {
+            if ([string]::IsNullOrWhiteSpace($forbidden)) { continue }
+            $escapedForbidden = [regex]::Escape($forbidden.Trim())
+            if ($sigAlgorithm -match $escapedForbidden -or ($sigAlgorithmOid -and $sigAlgorithmOid -match $escapedForbidden)) {
                 $violations.Add("Forbidden Signature Algorithm: '$sigAlgorithm' uses broken or deprecated cryptographic primitives.")
+                $isForbiddenSigAlg = $true
                 break
             }
         }
 
+        $effectiveAllowedSigAlgs = @($AllowedSignatureAlgorithms | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($decodedSuccessfully -and -not $isForbiddenSigAlg -and $effectiveAllowedSigAlgs.Count -gt 0) {
+            $isAllowedSigAlg = $false
+            foreach ($allowed in $effectiveAllowedSigAlgs) {
+                $trimmedAllowed = $allowed.Trim()
+                if ($sigAlgorithm -ieq $trimmedAllowed -or ($sigAlgorithmOid -and $sigAlgorithmOid -ieq $trimmedAllowed)) {
+                    $isAllowedSigAlg = $true
+                    break
+                }
+            }
+            if (-not $isAllowedSigAlg) {
+                $violations.Add("Disallowed Signature Algorithm: '$sigAlgorithm' is not in the permitted AllowedSignatureAlgorithms list.")
+            }
+        }
+
+        $effectiveRequireSan = $RequireSan -or $Strict
+        $effectiveDisallowWildcardSan = $DisallowWildcardSan -or $Strict
+        $effectiveDisallowUpnSan = $DisallowUpnSan -or $Strict
+
         # 4. Subject Alternative Name (SAN) Enforcement
-        if ($RequireSan -and $sanList.Count -eq 0) {
+        if ($effectiveRequireSan -and $sanList.Count -eq 0) {
             $violations.Add("Missing Subject Alternative Name (SAN): RFC 5280 / CA/Browser Forum rules require SAN extension for TLS endpoints.")
         }
 
         # 5. Wildcard Domain Enforcement
-        if ($DisallowWildcardSan) {
+        if ($effectiveDisallowWildcardSan) {
             foreach ($san in $sanList) {
                 if ($san -match '\*\.') {
                     $violations.Add("Disallowed Wildcard SAN: '$san' violates strict hostname naming policy.")
@@ -384,8 +468,24 @@ begin {
             }
         }
 
-        # Build Parsed Subject Table
-        $parsedSubject = Parse-DistinguishedName -DnString $subjectDn
+        # 6. UPN otherName (1.3.6.1.4.1.311.20.2.3) / ESC1 Anti-Spoofing Policy
+        foreach ($upn in $upnSans) {
+            if ($upn -eq '<malformed>') { continue }
+            $hasCnMismatch = (-not [string]::IsNullOrWhiteSpace($commonName)) -and ($commonName -ine $upn)
+            if ($effectiveDisallowUpnSan) {
+                if ($hasCnMismatch) {
+                    $violations.Add("Disallowed UPN SAN (ESC1 spoofing risk): 'UPN: $upn' (OID 1.3.6.1.4.1.311.20.2.3) is prohibited and conflicts with Subject CN '$commonName'.")
+                } else {
+                    $violations.Add("Disallowed UPN SAN (ESC1 spoofing risk): 'UPN: $upn' (OID 1.3.6.1.4.1.311.20.2.3) is prohibited by policy.")
+                }
+            } else {
+                if ($hasCnMismatch) {
+                    $warnings.Add("Potential ESC1 UPN SAN spoofing indicator: CSR combines Subject CN '$commonName' with UPN otherName '$upn' (OID 1.3.6.1.4.1.311.20.2.3). Re-run with -DisallowUpnSan or -Strict to enforce rejection.")
+                } else {
+                    $warnings.Add("UPN Subject Alternative Name detected: 'UPN: $upn' (OID 1.3.6.1.4.1.311.20.2.3). Verify template subject-to-SAN binding (ESC1 mitigation).")
+                }
+            }
+        }
 
         $result = [PSCustomObject]@{
             Source                  = $SourcePath

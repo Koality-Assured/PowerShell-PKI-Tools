@@ -72,6 +72,54 @@ Describe "PKI Validation Module Tests" {
             $result.SignatureValid | Should Be $false
         }
 
+        It "Rejects a valid-ASN.1 PKCS#10 CSR with a tampered signature" {
+            $fixture = Join-Path $fixturesDir "tampered_sig_valid_asn1.req"
+            $result = & $csrScript -Path $fixture
+            $result.IsValid | Should Be $false
+            $result.SignatureValid | Should Be $false
+            $result.KeySizeBits | Should Be 2048
+            ($result.Violations -join ' ') | Should Match "Cryptographic signature check failed"
+        }
+
+        It "Rejects a CSR whose signature algorithm is omitted from AllowedSignatureAlgorithms" {
+            $rsaFixture = Join-Path $fixturesDir "valid_rsa2048.req"
+            $rsaRejected = & $csrScript -Path $rsaFixture -AllowedSignatureAlgorithms @('sha384RSA')
+            $rsaRejected.IsValid | Should Be $false
+            ($rsaRejected.Violations -join ' ') | Should Match "Disallowed Signature Algorithm"
+
+            $eccFixture = Join-Path $fixturesDir "valid_ecc384.req"
+            $eccRejected = & $csrScript -Path $eccFixture -AllowedSignatureAlgorithms @('sha256RSA')
+            $eccRejected.IsValid | Should Be $false
+            ($eccRejected.Violations -join ' ') | Should Match "Disallowed Signature Algorithm"
+
+            $oidAccepted = & $csrScript -Path $rsaFixture -AllowedSignatureAlgorithms @('1.2.840.113549.1.1.11')
+            $oidAccepted.IsValid | Should Be $true
+            $oidAccepted.Violations.Count | Should Be 0
+        }
+
+        It "Flags UPN otherName SAN (1.3.6.1.4.1.311.20.2.3) ESC1 spoofing indicator in warnings by default" {
+            $fixture = Join-Path $fixturesDir "upn_san_spoof.req"
+            $result = & $csrScript -Path $fixture
+            $result.IsValid | Should Be $true
+            ($result.SubjectAlternativeNames -contains "UPN: administrator@corp.example.com") | Should Be $true
+            ($result.Warnings -join ' ') | Should Match "ESC1"
+            ($result.Warnings -join ' ') | Should Match "1\.3\.6\.1\.4\.1\.311\.20\.2\.3"
+        }
+
+        It "Rejects a UPN otherName SAN CSR when -DisallowUpnSan is enforced" {
+            $fixture = Join-Path $fixturesDir "upn_san_spoof.req"
+            $result = & $csrScript -Path $fixture -DisallowUpnSan
+            $result.IsValid | Should Be $false
+            ($result.Violations -join ' ') | Should Match "Disallowed UPN SAN"
+        }
+
+        It "Rejects a UPN otherName SAN CSR when -Strict is enforced" {
+            $fixture = Join-Path $fixturesDir "upn_san_spoof.req"
+            $result = & $csrScript -Path $fixture -Strict
+            $result.IsValid | Should Be $false
+            ($result.Violations -join ' ') | Should Match "Disallowed UPN SAN"
+        }
+
         It "Supports JSON output flag" {
             $fixture = Join-Path $fixturesDir "valid_rsa2048.req"
             $json = & $csrScript -Path $fixture -AsJson
