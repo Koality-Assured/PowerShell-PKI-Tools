@@ -222,6 +222,33 @@ Describe "PKI Validation Module Tests" {
             ($parsed.Violations -join ' ') | Should Match "Malformed DNS Subject Alternative Name"
             ($parsed.Violations -join ' ') | Should Match "Malformed UPN Subject Alternative Name"
         }
+
+        It "Unwraps both MethodInvocationException and TargetInvocationException in .NET CSR decoder catch block" {
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($csrScript, [ref]$null, [ref]$errors)
+            $errors.Count | Should Be 0
+            $fnAst = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-CsrStringContent' }, $true) | Select-Object -First 1
+            $fnAst | Should Not Be $null
+            $unwrapWhileAst = $fnAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.WhileStatementAst] -and $node.Condition.Extent.Text -match '\$innerEx' }, $true) | Select-Object -First 1
+            $unwrapWhileAst | Should Not Be $null
+
+            $cryptoEx = New-Object System.Security.Cryptography.CryptographicException("Invalid signature")
+            $tieEx = New-Object System.Reflection.TargetInvocationException("Invocation failed", $cryptoEx)
+            $mieEx = New-Object System.Management.Automation.MethodInvocationException("Method invocation failed", $tieEx)
+
+            $innerEx = $mieEx
+            . ([scriptblock]::Create($unwrapWhileAst.Extent.Text))
+            ($innerEx -is [System.Security.Cryptography.CryptographicException]) | Should Be $true
+
+            $innerEx = $tieEx
+            . ([scriptblock]::Create($unwrapWhileAst.Extent.Text))
+            ($innerEx -is [System.Security.Cryptography.CryptographicException]) | Should Be $true
+
+            $otherEx = New-Object System.InvalidOperationException("Non-wrapper error", $cryptoEx)
+            $innerEx = $otherEx
+            . ([scriptblock]::Create($unwrapWhileAst.Extent.Text))
+            ($innerEx -is [System.InvalidOperationException]) | Should Be $true
+        }
     }
 
     Context "Test-TlsCipherSupport.ps1" {

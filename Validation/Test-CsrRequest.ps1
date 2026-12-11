@@ -361,7 +361,7 @@ begin {
                         $sigValid = $true
                     } catch {
                         $innerEx = $_.Exception
-                        while ($innerEx -is [System.Reflection.TargetInvocationException] -and $innerEx.InnerException) {
+                        while (($innerEx -is [System.Reflection.TargetInvocationException] -or $innerEx -is [System.Management.Automation.MethodInvocationException]) -and $innerEx.InnerException) {
                             $innerEx = $innerEx.InnerException
                         }
                         if ($innerEx -is [System.Security.Cryptography.CryptographicException]) {
