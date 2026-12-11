@@ -59,6 +59,8 @@ class TestPkiFramework(unittest.TestCase):
             "tests/fixtures/no_san.req",
             "tests/fixtures/wildcard_san.req",
             "tests/fixtures/corrupted_signature.req",
+            "tests/fixtures/upn_san_spoof.req",
+            "tests/fixtures/tampered_sig_valid_asn1.req",
         ]
         for rel_path in required_paths:
             full_path = REPO_ROOT / rel_path
@@ -207,6 +209,19 @@ class TestPkiFramework(unittest.TestCase):
             san_ext = csr.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
             dns_names = san_ext.value.get_values_for_type(x509.DNSName)
             self.assertIn("*.corp.example.com", dns_names)
+
+        # 7. UPN SAN Spoofing (ESC1 pattern)
+        with open(fixtures_dir / "upn_san_spoof.req", "rb") as f:
+            csr = x509.load_pem_x509_csr(f.read())
+            self.assertTrue(csr.is_signature_valid)
+            san_ext = csr.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+            other_names = san_ext.value.get_values_for_type(x509.OtherName)
+            self.assertTrue(any(on.type_id.dotted_string == "1.3.6.1.4.1.311.20.2.3" for on in other_names))
+
+        # 8. Tampered signature with valid ASN.1 structure
+        with open(fixtures_dir / "tampered_sig_valid_asn1.req", "rb") as f:
+            csr = x509.load_pem_x509_csr(f.read())
+            self.assertFalse(csr.is_signature_valid)
 
 
 if __name__ == "__main__":
