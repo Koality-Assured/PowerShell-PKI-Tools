@@ -125,6 +125,92 @@ Describe "PKI Validation Module Tests" {
             $json = & $csrScript -Path $fixture -AsJson
             $json | Should Match '"IsValid":\s*true'
         }
+
+        It "Parses UPN SAN, Subject, key size, and signature OID cleanly via certutil fallback on upn_san_spoof.req" {
+            $fixture = Join-Path $fixturesDir "upn_san_spoof.req"
+            $result = & $csrScript -Path $fixture -Decoder CertUtil
+            $result.IsValid | Should Be $true
+            $result.SignatureValid | Should Be $true
+            $result.Subject | Should Be "CN=lowpriv-user.corp.example.com"
+            $result.KeySizeBits | Should Be 2048
+            $result.KeyAlgorithm | Should Match "RSA"
+            $result.SignatureAlgorithm | Should Be "sha256RSA"
+            ($result.SubjectAlternativeNames -contains "UPN: administrator@corp.example.com") | Should Be $true
+            ($result.Warnings -join ' ') | Should Match "ESC1"
+
+            $rejectedUpn = & $csrScript -Path $fixture -Decoder CertUtil -DisallowUpnSan
+            $rejectedUpn.IsValid | Should Be $false
+            ($rejectedUpn.Violations -join ' ') | Should Match "Disallowed UPN SAN"
+
+            $rejectedStrict = & $csrScript -Path $fixture -Decoder CertUtil -Strict
+            $rejectedStrict.IsValid | Should Be $false
+            ($rejectedStrict.Violations -join ' ') | Should Match "Disallowed UPN SAN"
+
+            $oidAccepted = & $csrScript -Path $fixture -Decoder CertUtil -AllowedSignatureAlgorithms @('1.2.840.113549.1.1.11')
+            $oidAccepted.IsValid | Should Be $true
+
+            $algRejected = & $csrScript -Path $fixture -Decoder CertUtil -AllowedSignatureAlgorithms @('sha384RSA')
+            $algRejected.IsValid | Should Be $false
+            ($algRejected.Violations -join ' ') | Should Match "Disallowed Signature Algorithm"
+        }
+
+        It "Detects tampered signatures and ECC P-384 / multi-RDN Subject cleanly via certutil fallback" {
+            $eccFixture = Join-Path $fixturesDir "valid_ecc384.req"
+            $eccResult = & $csrScript -Path $eccFixture -Decoder CertUtil
+            $eccResult.IsValid | Should Be $true
+            $eccResult.KeySizeBits | Should Be 384
+            $eccResult.KeyAlgorithm | Should Match "ECC|ECDSA"
+            $eccResult.SignatureAlgorithm | Should Be "sha384ECDSA"
+            $eccResult.CommonName | Should Be "ecc-endpoint.corp.example.com"
+
+            $tamperedFixture = Join-Path $fixturesDir "tampered_sig_valid_asn1.req"
+            $tamperedResult = & $csrScript -Path $tamperedFixture -Decoder CertUtil
+            $tamperedResult.IsValid | Should Be $false
+            $tamperedResult.SignatureValid | Should Be $false
+            $tamperedResult.KeySizeBits | Should Be 2048
+            ($tamperedResult.Violations -join ' ') | Should Match "Cryptographic signature check failed"
+        }
+
+        It "Validates malformed/control-char UPN/DNS SANs and unmapped signature OIDs in certutil parser" {
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($csrScript, [ref]$null, [ref]$errors)
+            $errors.Count | Should Be 0
+            $fnAst = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'ConvertFrom-CertUtilCsrOutput' }, $true) | Select-Object -First 1
+            $fnAst | Should Not Be $null
+            . ([scriptblock]::Create($fnAst.Extent.Text))
+
+            $syntheticOutput = @(
+                "PKCS10 Certificate Request:",
+                "Version: 1",
+                "Subject:",
+                "    CN=app01.corp.example.com",
+                "  Name Hash(sha1): 0000",
+                "Public Key Algorithm:",
+                "    Algorithm ObjectId: 1.2.840.113549.1.1.1 RSA (RSA_SIGN)",
+                "Public Key Length: 2048 bits",
+                "Certificate Extensions: 1",
+                "    2.5.29.17: Flags = 0, Length = 32",
+                "    Subject Alternative Name",
+                "        DNS Name=bad`0host.corp.example.com",
+                "        Other Name:",
+                "             Principal Name=admin`0@corp.example.com",
+                "        Other Name:",
+                "             Principal Name=",
+                "Signature Algorithm:",
+                "    Algorithm ObjectId: 1.2.840.113549.1.1.99",
+                "    Algorithm Parameters:",
+                "Signature matches Public Key"
+            )
+
+            $parsed = ConvertFrom-CertUtilCsrOutput -CertUtilOutput $syntheticOutput
+            $parsed.Decoded | Should Be $true
+            $parsed.SignatureValid | Should Be $true
+            $parsed.SignatureAlgorithmOid | Should Be "1.2.840.113549.1.1.99"
+            $parsed.SignatureAlgorithm | Should Be "1.2.840.113549.1.1.99"
+            ($parsed.UpnSans -contains "<malformed>") | Should Be $true
+            ($parsed.Violations -join ' ') | Should Match "Malformed DNS Subject Alternative Name"
+            ($parsed.Violations -join ' ') | Should Match "Malformed UPN Subject Alternative Name"
+        }
     }
 
     Context "Test-TlsCipherSupport.ps1" {
