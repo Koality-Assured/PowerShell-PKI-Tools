@@ -97,6 +97,17 @@ Describe "PKI Validation Module Tests" {
             $oidAccepted.Violations.Count | Should Be 0
         }
 
+        It "Uses exact OID matching for ForbiddenSignatureAlgorithms without false prefix matches" {
+            $rsaFixture = Join-Path $fixturesDir "valid_rsa2048.req"
+            $notForbidden = & $csrScript -Path $rsaFixture -ForbiddenSignatureAlgorithms @('1.2.840.113549.1.1.1')
+            $notForbidden.IsValid | Should Be $true
+            $notForbidden.Violations.Count | Should Be 0
+
+            $exactForbidden = & $csrScript -Path $rsaFixture -ForbiddenSignatureAlgorithms @('1.2.840.113549.1.1.11')
+            $exactForbidden.IsValid | Should Be $false
+            ($exactForbidden.Violations -join ' ') | Should Match "Forbidden Signature Algorithm"
+        }
+
         It "Flags UPN otherName SAN (1.3.6.1.4.1.311.20.2.3) ESC1 spoofing indicator in warnings by default" {
             $fixture = Join-Path $fixturesDir "upn_san_spoof.req"
             $result = & $csrScript -Path $fixture

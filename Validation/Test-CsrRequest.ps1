@@ -119,6 +119,11 @@ begin {
         'sha1ECDSA'   = '1.2.840.10045.4.1'
     }
 
+    $oidToSigAlgMap = @{}
+    foreach ($kvp in $sigAlgOidMap.GetEnumerator()) {
+        $oidToSigAlgMap[$kvp.Value] = $kvp.Key
+    }
+
     function ConvertFrom-CertUtilCsrOutput {
         param(
             [Parameter(Mandatory = $true)]
@@ -310,31 +315,65 @@ begin {
                 # Strip PEM headers if present to get raw bytes
                 $pemBody = $cleaned -replace '-----BEGIN [^-]+-----', '' -replace '-----END [^-]+-----', '' -replace '\s+', ''
                 $derBytes = [Convert]::FromBase64String($pemBody)
-                $loadOptsType = [Type]::GetType("System.Security.Cryptography.X509Certificates.CertificateRequestLoadOptions, System.Security.Cryptography.X509Certificates")
-                $loadMethod = $null
-                $invokeArgs = $null
-                if ($loadOptsType) {
-                    $loadMethod = $certReqType.GetMethod("LoadSigningRequest", [Type[]]@([byte[]], $loadOptsType))
-                    if ($loadMethod) {
-                        $invokeArgs = @($derBytes, [System.Enum]::ToObject($loadOptsType, 0))
-                    } else {
-                        $loadMethod = $certReqType.GetMethods() | Where-Object {
-                            $_.Name -eq 'LoadSigningRequest' -and
-                            $_.GetParameters().Length -eq 3 -and
-                            $_.GetParameters()[0].ParameterType -eq [byte[]] -and
-                            $_.GetParameters()[1].ParameterType -eq $loadOptsType
-                        } | Select-Object -First 1
-                        if ($loadMethod) {
-                            $invokeArgs = @($derBytes, [System.Enum]::ToObject($loadOptsType, 0), $null)
+
+                # Extract true PKCS#10 signatureAlgorithm OID from outer CertificationRequest ASN.1
+                # ($reqObj.HashAlgorithm reflects the caller-supplied signerHashAlgorithm, not the CSR's embedded OID)
+                $asnReaderType = [Type]::GetType("System.Formats.Asn1.AsnReader, System.Formats.Asn1")
+                if ($asnReaderType) {
+                    $ruleSet = [System.Formats.Asn1.AsnEncodingRules]::DER
+                    $csrReader = [System.Formats.Asn1.AsnReader]::new($derBytes, $ruleSet)
+                    $csrSeq = $csrReader.ReadSequence()
+                    [void]$csrSeq.ReadSequence() # certificationRequestInfo
+                    $sigAlgSeq = $csrSeq.ReadSequence() # signatureAlgorithm AlgorithmIdentifier
+                    $sigAlgorithmOid = $sigAlgSeq.ReadObjectIdentifier()
+                    if (-not [string]::IsNullOrWhiteSpace($sigAlgorithmOid)) {
+                        if ($oidToSigAlgMap.ContainsKey($sigAlgorithmOid)) {
+                            $sigAlgorithm = $oidToSigAlgMap[$sigAlgorithmOid]
+                        } else {
+                            $sigAlgorithm = $sigAlgorithmOid
                         }
                     }
                 }
 
-                if ($loadMethod -and $invokeArgs) {
-                    $reqObj = $loadMethod.Invoke($null, $invokeArgs)
-                    if ($reqObj) {
-                        # LoadSigningRequest with Default (0) verifies PKCS#10 signature and throws if invalid
+                $loadOptsType = [Type]::GetType("System.Security.Cryptography.X509Certificates.CertificateRequestLoadOptions, System.Security.Cryptography.X509Certificates")
+                $loadMethod = $null
+                if ($loadOptsType) {
+                    $loadMethod = $certReqType.GetMethod(
+                        "LoadSigningRequest",
+                        [Type[]]@(
+                            [byte[]],
+                            [System.Security.Cryptography.HashAlgorithmName],
+                            $loadOptsType,
+                            [System.Security.Cryptography.RSASignaturePadding]
+                        )
+                    )
+                }
+
+                if ($loadMethod) {
+                    $unsafeExtOpt = [System.Enum]::Parse($loadOptsType, 'UnsafeLoadCertificateExtensions')
+                    $skipSigOpt = [System.Enum]::Parse($loadOptsType, 'SkipSignatureValidation')
+                    $skipSigAndExtOpt = [System.Enum]::ToObject($loadOptsType, ([int]$unsafeExtOpt -bor [int]$skipSigOpt))
+
+                    $reqObj = $null
+                    try {
+                        # UnsafeLoadCertificateExtensions is required so PKCS#9 1.2.840.113549.1.9.14 populates CertificateExtensions
+                        $reqObj = $loadMethod.Invoke($null, @($derBytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256, $unsafeExtOpt, $null))
                         $sigValid = $true
+                    } catch {
+                        $innerEx = $_.Exception
+                        while ($innerEx -is [System.Reflection.TargetInvocationException] -and $innerEx.InnerException) {
+                            $innerEx = $innerEx.InnerException
+                        }
+                        if ($innerEx -is [System.Security.Cryptography.CryptographicException]) {
+                            $reqObj = $loadMethod.Invoke($null, @($derBytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256, $skipSigAndExtOpt, $null))
+                            $sigValid = $false
+                            $violations.Add("Cryptographic signature check failed: The CSR signature is invalid, corrupted, or does not match public key.")
+                        } else {
+                            throw
+                        }
+                    }
+
+                    if ($reqObj) {
                         if ($reqObj.SubjectName) {
                             $subjectDn = $reqObj.SubjectName.Name
                         }
@@ -368,28 +407,6 @@ begin {
                             }
                         }
 
-                        $hashName = $null
-                        if ($reqObj.PSObject.Properties['HashAlgorithm'] -and $reqObj.HashAlgorithm -and -not [string]::IsNullOrWhiteSpace($reqObj.HashAlgorithm.Name)) {
-                            $hashName = $reqObj.HashAlgorithm.Name.ToLowerInvariant()
-                        } elseif ($reqObj.PSObject.Properties['SignatureHashAlgorithm'] -and $reqObj.SignatureHashAlgorithm -and -not [string]::IsNullOrWhiteSpace($reqObj.SignatureHashAlgorithm.Algorithm)) {
-                            $hashName = $reqObj.SignatureHashAlgorithm.Algorithm
-                        }
-                        if (-not [string]::IsNullOrWhiteSpace($hashName)) {
-                            $pubOid = if ($reqObj.PublicKey -and $reqObj.PublicKey.Oid) { $reqObj.PublicKey.Oid.Value } else { '' }
-                            if ($hashName -match 'RSA|ECDSA|DSA') {
-                                $sigAlgorithm = $hashName
-                            } elseif ($keyAlgorithm -match 'RSA' -or $pubOid -eq '1.2.840.113549.1.1.1') {
-                                $sigAlgorithm = "${hashName}RSA"
-                            } elseif ($keyAlgorithm -match 'ECC|ECDSA' -or $pubOid -eq '1.2.840.10045.2.1') {
-                                $sigAlgorithm = "${hashName}ECDSA"
-                            } else {
-                                $sigAlgorithm = $hashName
-                            }
-                            if ($sigAlgOidMap.ContainsKey($sigAlgorithm)) {
-                                $sigAlgorithmOid = $sigAlgOidMap[$sigAlgorithm]
-                            }
-                        }
-
                         $extensionsDecoded = $true
                         if ($reqObj.CertificateExtensions) {
                             $seenExtensionOids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -405,7 +422,6 @@ begin {
                                 }
 
                                 if ($extOid -eq '2.5.29.17') {
-                                    $asnReaderType = [Type]::GetType("System.Formats.Asn1.AsnReader, System.Formats.Asn1")
                                     if ($asnReaderType -and $ext.RawData) {
                                         try {
                                             $ruleSet = [System.Formats.Asn1.AsnEncodingRules]::DER
@@ -502,6 +518,9 @@ begin {
                             $warnings.Clear()
                         }
                     }
+                } else {
+                    $sigAlgorithm = 'Unknown'
+                    $sigAlgorithmOid = $null
                 }
             } catch {
                 Write-Verbose "Modern .NET CertificateRequest decoder bypassed: $_"
@@ -750,8 +769,14 @@ begin {
         $isForbiddenSigAlg = $false
         foreach ($forbidden in $ForbiddenSignatureAlgorithms) {
             if ([string]::IsNullOrWhiteSpace($forbidden)) { continue }
-            $escapedForbidden = [regex]::Escape($forbidden.Trim())
-            if ($sigAlgorithm -match $escapedForbidden -or ($sigAlgorithmOid -and $sigAlgorithmOid -match $escapedForbidden)) {
+            $trimmedForbidden = $forbidden.Trim()
+            if ($trimmedForbidden -match '^[0-9]+(?:\.[0-9]+)+$') {
+                $matchedForbidden = ($sigAlgorithm -ieq $trimmedForbidden) -or ($sigAlgorithmOid -and $sigAlgorithmOid -ieq $trimmedForbidden)
+            } else {
+                $escapedForbidden = [regex]::Escape($trimmedForbidden)
+                $matchedForbidden = ($sigAlgorithm -match $escapedForbidden) -or ($sigAlgorithmOid -and $sigAlgorithmOid -match $escapedForbidden)
+            }
+            if ($matchedForbidden) {
                 $violations.Add("Forbidden Signature Algorithm: '$sigAlgorithm' uses broken or deprecated cryptographic primitives.")
                 $isForbiddenSigAlg = $true
                 break
